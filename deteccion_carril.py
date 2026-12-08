@@ -2,15 +2,14 @@
 #   A. Detectar el carril por el que circula el auto, detectando las dos líneas que lo delimitan
 #   B. Generar y guardar cada video con las líneas del carril resaltadas en azul
 #
-# Pipeline por frame:
-#   1. ROI trapezoidal con cv2.fillPoly (AYUDA #2): solo la calzada delante del auto.
+# Pipeline por frame (todo con funciones vistas en clase):
+#   1. ROI trapezoidal con cv2.fillPoly (AYUDA #2 del enunciado): solo la calzada delante del auto.
 #   2. Escala de grises + umbral de Otsu calculado SOLO con los píxeles de la ROI (U3): separa la pintura
 #      (clara) del asfalto (oscuro). El umbral se recalcula en cada frame: no hay umbral de intensidad fijo.
-#   3. Bordes con Canny (U3).
-#   4. Segmentos con la transformada de Hough probabilística cv2.HoughLinesP (U3, AYUDA #1).
-#   5. Cada segmento se asigna a la línea izquierda o derecha según el signo de su pendiente y el lado de la
-#      imagen en que está; con todos los segmentos de un lado se ajusta UNA recta (cuadrados mínimos).
-#   6. Se dibujan las dos rectas en azul y se guarda el video.
+#   3. Transformada de Hough cv2.HoughLines (U3) sobre cada mitad de la imagen binaria: cada píxel de pintura
+#      vota por todas las rectas (rho, theta) que pasan por él y nos quedamos con la recta MÁS VOTADA cuyo
+#      ángulo corresponde a ese lado del carril.
+#   4. Se dibujan las dos rectas en azul y se guarda el video (cv2.VideoWriter, ejemplo de la cátedra).
 import os
 import cv2
 import numpy as np
@@ -31,15 +30,10 @@ ROI_Y_SUP = 0.60                # altura del borde superior del trapecio (fracci
 ROI_X_INF = (0.10, 0.95)        # extremos izquierdo y derecho de la base (fracción de W)
 ROI_X_SUP = (0.46, 0.54)        # extremos izquierdo y derecho del borde superior (fracción de W)
 
-# Canny: se aplica sobre la imagen BINARIA (0/255), donde el gradiente vale 0 o es máximo, así que los dos
-# umbrales no influyen en el resultado. Se usan los valores del apunte de teoría (U3).
-CANNY_T1, CANNY_T2 = 0.04 * 255, 0.1 * 255
-
-# Hough probabilística: rho = 1 píxel y theta = 1 grado como en clase. Los otros tres parámetros están en
-# FRACCIÓN de la altura de la ROI, para que no dependan de la resolución del video:
-HOUGH_VOTOS = 0.10       # votos mínimos (puntos de borde alineados) para aceptar un segmento
-HOUGH_LONG_MIN = 0.10    # longitud mínima de un segmento
-HOUGH_GAP_MAX = 0.20     # hueco máximo para unir puntos en un mismo segmento (une los trazos de la línea discontinua)
+# Hough: rho = 1 píxel y theta = 1 grado, como en clase. El umbral de votos solo descarta rectas sin apoyo
+# (no elige la línea: la elegida es siempre la más votada). Está en fracción de la altura de la ROI para que
+# no dependa de la resolución del video.
+HOUGH_VOTOS = 0.10
 
 AZUL = (255, 0, 0)       # OpenCV trabaja en BGR
 GROSOR = 8
@@ -77,105 +71,101 @@ def segmentar_pintura(frame, roi):
     return gris, T, binaria
 
 
-def detectar_segmentos(bordes, alto_roi):
-    """Transformada de Hough probabilística (AYUDA #1). Devuelve una lista de (x1, y1, x2, y2)."""
-    lineas = cv2.HoughLinesP(bordes, rho=1, theta=np.pi / 180,
-                             threshold=int(HOUGH_VOTOS * alto_roi), lines=np.array([]),
-                             minLineLength=int(HOUGH_LONG_MIN * alto_roi),
-                             maxLineGap=int(HOUGH_GAP_MAX * alto_roi))
+def es_del_lado(theta, lado):
+    """theta es el ángulo de la NORMAL a la recta (x*cos(theta) + y*sin(theta) = rho), con el eje y hacia abajo.
+    La línea izquierda del carril sube hacia la derecha: su normal apunta abajo-derecha, 0 < theta < 90°.
+    La línea derecha sube hacia la izquierda: su normal apunta abajo-izquierda, 90° < theta < 180°.
+    theta = 90° es una recta horizontal, que nunca es una línea del carril."""
+    if lado == 'izquierda':
+        return 0 < theta < np.pi / 2
+    return np.pi / 2 < theta < np.pi
+
+
+def detectar_linea(binaria, lado, alto_roi):
+    """Hough (U3) sobre la mitad de la imagen binaria que corresponde al lado. cv2.HoughLines devuelve las
+    rectas ordenadas de más a menos votadas: la primera que tiene el ángulo del lado es la línea del carril.
+    Devuelve (rho, theta), o None si no hay ninguna, y la lista de rectas candidatas (para mostrarlas)."""
+    W = binaria.shape[1]
+    mitad = binaria.copy()
+    if lado == 'izquierda':
+        mitad[:, W // 2:] = 0
+    else:
+        mitad[:, :W // 2] = 0
+    lineas = cv2.HoughLines(mitad, rho=1, theta=np.pi / 180, threshold=int(HOUGH_VOTOS * alto_roi))
     if lineas is None:
-        return []
-    return [tuple(int(v) for v in l) for l in lineas.reshape(-1, 4)]
+        return None, []
+    candidatas = [(float(rho), float(theta)) for rho, theta in lineas.reshape(-1, 2) if es_del_lado(theta, lado)]
+    if len(candidatas) == 0:
+        return None, []
+    return candidatas[0], candidatas
 
 
-def separar_lados(segmentos, W):
-    """En la imagen el eje y crece hacia abajo: la línea IZQUIERDA del carril sube hacia la derecha
-    (pendiente negativa) y está en la mitad izquierda; la DERECHA tiene pendiente positiva y está en la
-    mitad derecha. Lo que no cumple eso (segmentos horizontales, de otros carriles, etc.) se descarta."""
-    izquierda, derecha = [], []
-    for x1, y1, x2, y2 in segmentos:
-        if x1 == x2:
-            continue
-        pendiente = (y2 - y1) / (x2 - x1)
-        x_medio = (x1 + x2) / 2
-        if pendiente < 0 and x_medio < W / 2:
-            izquierda.append((x1, y1, x2, y2))
-        elif pendiente > 0 and x_medio > W / 2:
-            derecha.append((x1, y1, x2, y2))
-    return izquierda, derecha
+def x_de_la_recta(recta, y):
+    """De x*cos(theta) + y*sin(theta) = rho (U3) se despeja x. cos(theta) no es 0 porque nunca se aceptan
+    rectas horizontales (theta = 90°)."""
+    rho, theta = recta
+    return int((rho - y * np.sin(theta)) / np.cos(theta))
 
 
-def ajustar_recta(segmentos):
-    """Recta de cuadrados mínimos x = a*y + b que pasa por todos los extremos de los segmentos de un lado.
-    Se escribe x en función de y porque después se dibuja entre dos alturas fijas (base del frame y borde
-    superior de la ROI). Devuelve (a, b) o None si no hay segmentos."""
-    if len(segmentos) == 0:
-        return None
-    xs = [x for x1, y1, x2, y2 in segmentos for x in (x1, x2)]
-    ys = [y for x1, y1, x2, y2 in segmentos for y in (y1, y2)]
-    a, b = np.polyfit(ys, xs, 1)
-    return a, b
+def dibujar_recta(img, recta, y_inf, y_sup, color, grosor):
+    cv2.line(img, (x_de_la_recta(recta, y_inf), y_inf), (x_de_la_recta(recta, y_sup), y_sup), color, grosor)
 
 
 def dibujar_carril(frame, rectas, y_inf, y_sup):
     salida = frame.copy()
     for recta in rectas:
-        if recta is None:
-            continue
-        a, b = recta
-        cv2.line(salida, (int(a * y_inf + b), y_inf), (int(a * y_sup + b), y_sup), AZUL, GROSOR)
+        if recta is not None:
+            dibujar_recta(salida, recta, y_inf, y_sup, AZUL, GROSOR)
     return salida
 
 
 def procesar_frame(frame, roi):
-    """Pipeline completo de un frame. Devuelve las rectas y todos los pasos intermedios."""
-    H, W = frame.shape[:2]
+    """Pipeline completo de un frame. Devuelve las dos rectas y los pasos intermedios."""
+    H = frame.shape[0]
     alto_roi = H - int(ROI_Y_SUP * H)
     gris, T, binaria = segmentar_pintura(frame, roi)
-    bordes = cv2.Canny(binaria, CANNY_T1, CANNY_T2)
-    segmentos = detectar_segmentos(bordes, alto_roi)
-    izquierda, derecha = separar_lados(segmentos, W)
-    rectas = [ajustar_recta(izquierda), ajustar_recta(derecha)]
-    return rectas, dict(gris=gris, T=T, binaria=binaria, bordes=bordes, segmentos=segmentos,
-                        izquierda=izquierda, derecha=derecha)
+    izquierda, candidatas_izq = detectar_linea(binaria, 'izquierda', alto_roi)
+    derecha, candidatas_der = detectar_linea(binaria, 'derecha', alto_roi)
+    # Para la figura alcanza con las 10 más votadas de cada lado
+    return [izquierda, derecha], dict(gris=gris, T=T, binaria=binaria,
+                                      candidatas=candidatas_izq[:10] + candidatas_der[:10])
 
 
 def mostrar_etapas(nombre, frame, roi, vertices, rectas, pasos):
     """Figura con las etapas del procesamiento de un frame (para el informe)."""
-    H = frame.shape[0]
+    H, W = frame.shape[:2]
     y_sup = int(ROI_Y_SUP * H)
     rgb = lambda img: cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
     con_roi = frame.copy()
-    cv2.polylines(con_roi, [vertices], isClosed=True, color=(0, 255, 0), thickness=3)
+    for i in range(4):          # contorno del trapecio
+        p1, p2 = vertices[i], vertices[(i + 1) % 4]
+        cv2.line(con_roi, (int(p1[0]), int(p1[1])), (int(p2[0]), int(p2[1])), (0, 255, 0), 3)
 
-    con_segmentos = frame.copy()
-    for x1, y1, x2, y2 in pasos['segmentos']:
-        cv2.line(con_segmentos, (x1, y1), (x2, y2), (0, 0, 255), 2)        # rojo: descartados
-    for x1, y1, x2, y2 in pasos['izquierda'] + pasos['derecha']:
-        cv2.line(con_segmentos, (x1, y1), (x2, y2), (0, 255, 255), 3)      # amarillo: aceptados
+    # Rectas candidatas de Hough (rojo) y la más votada de cada lado (amarillo)
+    con_rectas = cv2.cvtColor(pasos['binaria'], cv2.COLOR_GRAY2BGR)
+    cv2.line(con_rectas, (W // 2, y_sup), (W // 2, H - 1), (255, 255, 255), 1)   # división en mitades
+    for recta in pasos['candidatas'][::-1]:
+        dibujar_recta(con_rectas, recta, H - 1, y_sup, (0, 0, 255), 1)
+    for recta in rectas:
+        if recta is not None:
+            dibujar_recta(con_rectas, recta, H - 1, y_sup, (0, 255, 255), 2)
 
     plt.figure(figsize=(15, 9))
     plt.suptitle(f'{nombre}: etapas del procesamiento (frame 0)')
     plt.subplot(231), plt.imshow(rgb(con_roi)), plt.title('1. Frame original + ROI (fillPoly)'), plt.axis('off')
     plt.subplot(232), plt.imshow(pasos['gris'] * (roi > 0), cmap='gray'), plt.title('2. Grises dentro de la ROI'), plt.axis('off')
     plt.subplot(233)
-    plt.hist(pasos['gris'][roi > 0].ravel(), bins=256, range=(0, 256))
+    plt.hist(pasos['gris'][roi > 0].flatten(), bins=256, range=(0, 256))
     plt.axvline(pasos['T'], color='r', label=f"Otsu T = {pasos['T']:.0f}")
-    plt.yscale('log'), plt.legend(), plt.title('3. Histograma de la ROI (escala log)')
+    plt.ylim([0, 1000]), plt.legend(), plt.title('3. Histograma de la ROI (eje y recortado)')
     plt.subplot(234), plt.imshow(pasos['binaria'], cmap='gray'), plt.title('4. Pintura: gris > T'), plt.axis('off')
-    plt.subplot(235), plt.imshow(pasos['bordes'], cmap='gray'), plt.title('5. Bordes (Canny)'), plt.axis('off')
-    plt.subplot(236), plt.imshow(rgb(con_segmentos))
-    plt.title(f"6. HoughLinesP: {len(pasos['izquierda'])} izq + {len(pasos['derecha'])} der "
-              f"(amarillo), {len(pasos['segmentos']) - len(pasos['izquierda']) - len(pasos['derecha'])} descartados (rojo)",
-              fontsize=9)
+    plt.subplot(235), plt.imshow(rgb(con_rectas))
+    plt.title('5. Hough por mitad: 10 más votadas de cada lado (rojo), la ganadora (amarillo)', fontsize=9)
+    plt.axis('off')
+    plt.subplot(236), plt.imshow(rgb(dibujar_carril(frame, rectas, H - 1, y_sup))), plt.title('6. Carril detectado')
     plt.axis('off')
     mostrar_figura(f'{nombre}_etapas.png')
-
-    resultado = dibujar_carril(frame, rectas, H - 1, y_sup)
-    plt.figure(figsize=(10, 6))
-    plt.imshow(rgb(resultado)), plt.title(f'{nombre}: carril detectado (frame 0)'), plt.axis('off')
-    mostrar_figura(f'{nombre}_resultado.png')
 
 
 def procesar_video(nombre):
@@ -201,8 +191,8 @@ def procesar_video(nombre):
         if n == 0:
             mostrar_etapas(nombre, frame, roi, vertices, rectas, pasos)
 
-        # Si en un frame no aparece alguna de las líneas (por ejemplo, entre dos trazos de la línea
-        # discontinua), se mantiene la del frame anterior: el carril no cambia de golpe entre frames.
+        # Si en un frame no aparece alguna de las líneas se mantiene la del frame anterior:
+        # el carril no cambia de golpe entre dos frames consecutivos (1/25 s).
         for i in range(2):
             if rectas[i] is None:
                 sin_deteccion[i] += 1

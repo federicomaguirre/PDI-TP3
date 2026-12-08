@@ -41,7 +41,7 @@ python deteccion_carril.py
 
 Por cada video:
 
-1. Muestra una figura con las etapas del procesamiento del primer frame (ROI, grises, histograma con el umbral de Otsu, pintura segmentada, bordes de Canny y segmentos de Hough) y otra con el carril detectado. Hay que cerrar cada ventana para que siga. Las figuras se guardan en `informe_figuras/`.
+1. Muestra una figura con las etapas del procesamiento del primer frame (ROI, grises, histograma con el umbral de Otsu, pintura segmentada, rectas candidatas de la transformada de Hough y carril detectado). Hay que cerrar la ventana para que siga. Las figuras se guardan en `informe_figuras/`.
 2. Reproduce el video con las líneas del carril en azul (tecla `q` para cortar) y lo guarda en `salida/<video>_carril.mp4`.
 3. Imprime la cantidad de frames, el rango del umbral de Otsu calculado y cuántos frames no tuvieron detección.
 
