@@ -37,9 +37,9 @@ def detectar_linea(img_th, lado, umbral_votos, width):
 
 
 # Dibuja la linea desde abajo del frame hasta arriba de la ROI.
-# Despejamos x de la ecuacion de la recta como en clase.
+# Despejamos x de la ecuacion de la recta: x = (rho - y*sin(theta)) / cos(theta).
 def dibujar_linea(img, rho, theta, y1, y2, color, grosor):
-    x1 = int((rho - y1*np.sin(theta)) / (np.cos(theta) + np.finfo(np.float64).eps))   # Importante sumar eps!
+    x1 = int((rho - y1*np.sin(theta)) / (np.cos(theta) + np.finfo(np.float64).eps))   # eps para no dividir por cero
     x2 = int((rho - y2*np.sin(theta)) / (np.cos(theta) + np.finfo(np.float64).eps))
     cv2.line(img, (x1, y1), (x2, y2), color, grosor)
 
